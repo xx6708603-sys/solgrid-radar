@@ -1,0 +1,106 @@
+"""Self-tests: run with `python3 -m pytest tests/` or `python3 tests/test_engine.py`."""
+import math
+import os
+import sys
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
+from engine import GridConfig, run_buy_hold, run_dca, run_grid  # noqa: E402
+from fixtures import Candle, build_fixtures  # noqa: E402
+from coingecko_client import CoinGeckoClient, plan_config  # noqa: E402
+from risk import score_token  # noqa: E402
+
+
+def sawtooth(n=400, base=100.0, amp=0.15, period=40):
+    out = []
+    for i in range(n):
+        p = base * (1 + amp * math.sin(2 * math.pi * i / period))
+        out.append(Candle(1759276800 + i * 3600, p, p * 1.01, p * 0.99, p, 1.0))
+    return out
+
+
+def crash(n=400, start=100.0):
+    out, p = [], start
+    for i in range(n):
+        p *= 0.995
+        out.append(Candle(1759276800 + i * 3600, p, p * 1.005, p * 0.995, p, 1.0))
+    return out
+
+
+def test_grid_trades_on_sawtooth():
+    r = run_grid(sawtooth(), 10000, GridConfig(band_pct=0.20, grids=20, per_grid_usd=150))
+    assert r.buys > 0 and r.sells > 0, "grid should both buy and sell in a range"
+    assert r.realized_grid_profit > 0, "completed grid round-trips should realize profit"
+    assert r.fees_paid > 0
+
+
+def test_grid_beats_hold_in_crash_with_breaker():
+    c = crash()
+    # per-grid 450 => up to 9000 of 10000 deployed, so total equity can breach -20%
+    g = run_grid(c, 10000, GridConfig(band_pct=0.40, grids=20, per_grid_usd=450))
+    h = run_buy_hold(c, 10000)
+    assert g.final_equity > h.final_equity, "grid should lose less than buy&hold in a crash"
+    assert g.breaker_events >= 1, "breaker should trip in a -86% crash"
+
+
+def test_dca_buys_daily():
+    r = run_dca(sawtooth(n=24 * 30), 10000, daily_usd=50)
+    assert r.buys == 30, f"expected 30 daily buys, got {r.buys}"
+    assert r.fees_paid > 0
+
+
+def test_equity_curve_length_and_bounds():
+    c = sawtooth()
+    r = run_grid(c, 10000, GridConfig())
+    assert len(r.equity_curve) == len(c)
+    assert all(eq >= 0 for _, eq in r.equity_curve)
+    assert -100 <= r.max_drawdown_pct <= 0
+
+
+def test_risk_score_bounds_and_ordering():
+    fx = build_fixtures()
+    scores = {s: score_token(t.candles, t.market_cap_usd, t.pool_liquidity_usd,
+                             t.top10_holder_share)["score"] for s, t in fx.items()}
+    assert all(0 <= v <= 100 for v in scores.values())
+    assert scores["BONK"] > scores["SOL"], "high-vol thin-liquidity fixture must score riskier"
+
+
+def test_fixtures_deterministic():
+    a, b = build_fixtures(), build_fixtures()
+    assert a["SOL"].candles[100].close == b["SOL"].candles[100].close
+
+
+def test_breaker_hysteresis_no_flapping():
+    # Price falls through -20% equity, then hovers just above the trip line
+    # but below the 85% resume line: breaker must stay on (one event, no buys
+    # during the hover), instead of toggling every candle.
+    out, p = [], 100.0
+    for i in range(300):
+        p *= 0.997  # steady fall to ~40
+        out.append(Candle(1759276800 + i * 3600, p, p * 1.001, p * 0.999, p, 1.0))
+    for i in range(300, 360):
+        p = 44.0  # flat hover after the fall
+        out.append(Candle(1759276800 + i * 3600, p, p * 1.001, p * 0.999, p, 1.0))
+    r = run_grid(out, 10000, GridConfig(band_pct=0.40, grids=20, per_grid_usd=450))
+    ons = [e for e in r.trade_log if e["type"] == "breaker_on"]
+    offs = [e for e in r.trade_log if e["type"] == "breaker_off"]
+    assert len(ons) == 1 and len(offs) == 0, (len(ons), len(offs))
+    trip_ts = ons[0]["ts"]
+    late_buys = [e for e in r.trade_log if e["type"] == "buy" and e["ts"] > trip_ts]
+    assert not late_buys, "no buys while breaker is on"
+
+
+def test_coingecko_plan_routing():
+    assert plan_config("analyst") == ("https://pro-api.coingecko.com/api/v3", "x-cg-pro-api-key")
+    assert plan_config("pro")[1] == "x-cg-pro-api-key"
+    assert plan_config("demo") == ("https://api.coingecko.com/api/v3", "x-cg-demo-api-key")
+    c = CoinGeckoClient(api_key="test-key", plan="analyst")
+    assert c.base.endswith("pro-api.coingecko.com/api/v3") and c.header == "x-cg-pro-api-key"
+    assert CoinGeckoClient(api_key="").configured is False
+
+
+if __name__ == "__main__":
+    fns = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
+    for fn in fns:
+        fn()
+        print("PASS", fn.__name__)
+    print(f"{len(fns)} tests passed")

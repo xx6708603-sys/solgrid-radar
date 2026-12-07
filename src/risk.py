@@ -1,0 +1,74 @@
+"""Token risk radar: 0-100 score (higher = riskier) with explainable factors.
+
+Factors (weights): volatility 30, liquidity 25, market cap 15,
+drawdown-from-window-high 15, holder concentration 15.
+Liquidity uses pool reserve (CoinGecko onchain) and volume/liquidity turnover.
+Holder concentration comes from Solana RPC getTokenLargestAccounts when live;
+fixtures provide a stand-in share.
+"""
+from __future__ import annotations
+
+import math
+import statistics
+
+
+def _clamp(x: float, lo: float = 0.0, hi: float = 1.0) -> float:
+    return max(lo, min(hi, x))
+
+
+def annualized_volatility(candles) -> float:
+    rets = [math.log(candles[i].close / candles[i - 1].close)
+            for i in range(1, len(candles)) if candles[i - 1].close > 0]
+    if len(rets) < 2:
+        return 0.0
+    return statistics.pstdev(rets) * math.sqrt(24 * 365)
+
+
+def window_drawdown(candles) -> float:
+    peak, dd = -math.inf, 0.0
+    for c in candles:
+        peak = max(peak, c.close)
+        dd = min(dd, c.close / peak - 1.0)
+    return dd
+
+
+def score_token(candles, market_cap_usd: float, pool_liquidity_usd: float,
+                top10_holder_share: float) -> dict:
+    vol = annualized_volatility(candles)
+    dd = window_drawdown(candles)
+    last24_vol = sum(c.volume for c in candles[-24:])  # fixture units / USD when live
+    turnover = last24_vol / pool_liquidity_usd if pool_liquidity_usd else 0.0
+
+    f_vol = _clamp(vol / 2.5)                                   # 250% ann. vol -> max
+    f_liq = _clamp(1 - math.log10(max(pool_liquidity_usd, 1)) / 8)  # $100M -> 0
+    f_mcap = _clamp(1 - math.log10(max(market_cap_usd, 1)) / 11)    # $100B -> 0
+    f_dd = _clamp(abs(dd) / 0.8)                                # -80% -> max
+    f_conc = _clamp((top10_holder_share - 0.1) / 0.6)           # 70% top10 -> max
+
+    score = round(30 * f_vol + 25 * f_liq + 15 * f_mcap + 15 * f_dd + 15 * f_conc, 1)
+    grade = ("A" if score < 20 else "B" if score < 40 else "C" if score < 60
+             else "D" if score < 80 else "E")
+    notes = []
+    if f_vol > 0.6:
+        notes.append("Extreme volatility: grid bands will be crossed constantly; widen bands or cut size.")
+    if f_liq > 0.5:
+        notes.append("Thin pool liquidity: slippage will eat grid spacing; backtest fills are optimistic.")
+    if f_conc > 0.5:
+        notes.append("Top-10 holders control a large share: single-wallet dumps can gap through the grid.")
+    if f_dd > 0.5:
+        notes.append("Deep drawdown in window: capital deploys early and rides the fall; breaker matters.")
+    if not notes:
+        notes.append("No single dominant risk factor in this window.")
+    return {
+        "score": score, "grade": grade,
+        "factors": {
+            "volatility": {"value": round(vol, 3), "weight": 30, "subscore": round(f_vol, 3)},
+            "liquidity": {"pool_usd": pool_liquidity_usd, "turnover_24h": round(turnover, 4),
+                          "weight": 25, "subscore": round(f_liq, 3)},
+            "market_cap": {"usd": market_cap_usd, "weight": 15, "subscore": round(f_mcap, 3)},
+            "drawdown": {"value": round(dd, 4), "weight": 15, "subscore": round(f_dd, 3)},
+            "holder_concentration": {"top10_share": top10_holder_share, "weight": 15,
+                                     "subscore": round(f_conc, 3)},
+        },
+        "notes": notes,
+    }

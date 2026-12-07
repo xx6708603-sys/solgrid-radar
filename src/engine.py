@@ -1,0 +1,170 @@
+"""Grid + DCA backtest engine with drawdown circuit breaker.
+
+Strategy semantics (paper trading only, spot long, no leverage):
+- Grid starts from cash. When price crosses down through a grid level, buy one
+  lot sized `per_grid_usd` at that level. When price rises to the next level
+  above a held lot's buy level, sell that lot. Fees are charged per side.
+- DCA buys a fixed USD amount once per day at the day's first close.
+- Circuit breaker: if total equity falls below `breaker_ratio` of initial
+  capital, all new buys pause (sells of held lots still allowed) until equity
+  recovers above `resume_ratio` (hysteresis: trip at 80%, resume at 85%, so
+  equity hovering at the line cannot toggle buys on/off every candle).
+  Mirrors the operator's -20% rule.
+- Fill model: a level is filled if the candle range touches it. No slippage;
+  results are therefore optimistic vs live DEX execution. Documented in README.
+"""
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass, field
+
+
+@dataclass
+class GridConfig:
+    band_pct: float = 0.40          # +/- band around anchor price
+    grids: int = 20
+    per_grid_usd: float = 150.0
+    fee_rate: float = 0.0025        # 0.25% per side, typical DEX swap fee
+
+
+@dataclass
+class BacktestResult:
+    strategy: str
+    initial_usd: float
+    final_equity: float
+    total_return_pct: float
+    max_drawdown_pct: float
+    trades: int
+    buys: int
+    sells: int
+    realized_grid_profit: float
+    fees_paid: float
+    breaker_events: int
+    equity_curve: list = field(default_factory=list)   # [[ts, equity], ...]
+    trade_log: list = field(default_factory=list)
+
+
+def _metrics(curve: list) -> float:
+    peak, max_dd = -math.inf, 0.0
+    for _, eq in curve:
+        peak = max(peak, eq)
+        if peak > 0:
+            max_dd = min(max_dd, eq / peak - 1.0)
+    return max_dd * 100.0
+
+
+def run_grid(candles, capital: float, cfg: GridConfig,
+             breaker_ratio: float = 0.80, resume_ratio: float = 0.85) -> BacktestResult:
+    anchor = candles[0].close
+    lo, hi = anchor * (1 - cfg.band_pct), anchor * (1 + cfg.band_pct)
+    step = (hi - lo) / cfg.grids
+    levels = [lo + step * i for i in range(cfg.grids + 1)]
+
+    cash = capital
+    lots = {}          # level index -> qty held (bought at that level)
+    realized = 0.0
+    fees = 0.0
+    buys = sells = 0
+    breaker_events = 0
+    breaker_on = False
+    curve, log = [], []
+    prev_close = candles[0].close
+
+    for c in candles:
+        equity = cash + sum(q * c.close for q in lots.values())
+        if not breaker_on and equity < capital * breaker_ratio:
+            breaker_on = True
+            breaker_events += 1
+            log.append({"ts": c.ts, "type": "breaker_on", "equity": round(equity, 2)})
+        elif breaker_on and equity >= capital * resume_ratio:
+            breaker_on = False
+            log.append({"ts": c.ts, "type": "breaker_off", "equity": round(equity, 2)})
+
+        # sells first: lot bought at level i sells when price reaches level i+1
+        for i in sorted(list(lots.keys())):
+            if i + 1 <= cfg.grids and c.high >= levels[i + 1]:
+                qty = lots.pop(i)
+                proceeds = qty * levels[i + 1]
+                fee = proceeds * cfg.fee_rate
+                cash += proceeds - fee
+                fees += fee
+                realized += proceeds - fee - qty * levels[i]
+                sells += 1
+                log.append({"ts": c.ts, "type": "sell", "level": i + 1,
+                            "price": round(levels[i + 1], 6), "qty": round(qty, 6)})
+        # buys: price crosses down through level i (and candle low touches it)
+        if not breaker_on:
+            for i in range(cfg.grids + 1):
+                if i in lots or i == cfg.grids:
+                    continue
+                if prev_close > levels[i] >= c.low and cash >= cfg.per_grid_usd:
+                    spend = cfg.per_grid_usd
+                    fee = spend * cfg.fee_rate
+                    qty = (spend - fee) / levels[i]
+                    cash -= spend
+                    fees += fee
+                    lots[i] = qty
+                    buys += 1
+                    log.append({"ts": c.ts, "type": "buy", "level": i,
+                                "price": round(levels[i], 6), "qty": round(qty, 6)})
+        prev_close = c.close
+        curve.append([c.ts, round(cash + sum(q * c.close for q in lots.values()), 2)])
+
+    final = curve[-1][1]
+    return BacktestResult(
+        strategy=f"grid ±{int(cfg.band_pct*100)}% / {cfg.grids} grids",
+        initial_usd=capital, final_equity=final,
+        total_return_pct=round((final / capital - 1) * 100, 2),
+        max_drawdown_pct=round(_metrics(curve), 2),
+        trades=buys + sells, buys=buys, sells=sells,
+        realized_grid_profit=round(realized, 2), fees_paid=round(fees, 2),
+        breaker_events=breaker_events, equity_curve=curve, trade_log=log)
+
+
+def run_dca(candles, capital: float, daily_usd: float = 50.0,
+            fee_rate: float = 0.0025, breaker_ratio: float = 0.80,
+            resume_ratio: float = 0.85) -> BacktestResult:
+    cash, qty, fees, buys = capital, 0.0, 0.0, 0
+    breaker_on, breaker_events = False, 0
+    curve, log = [], []
+    last_day = None
+    for c in candles:
+        day = c.ts // 86400
+        equity = cash + qty * c.close
+        if not breaker_on and equity < capital * breaker_ratio:
+            breaker_on, breaker_events = True, breaker_events + 1
+            log.append({"ts": c.ts, "type": "breaker_on", "equity": round(equity, 2)})
+        elif breaker_on and equity >= capital * resume_ratio:
+            breaker_on = False
+            log.append({"ts": c.ts, "type": "breaker_off", "equity": round(equity, 2)})
+        if day != last_day:
+            last_day = day
+            if not breaker_on and cash >= daily_usd:
+                fee = daily_usd * fee_rate
+                qty += (daily_usd - fee) / c.close
+                cash -= daily_usd
+                fees += fee
+                buys += 1
+                log.append({"ts": c.ts, "type": "buy", "price": c.close,
+                            "qty": round((daily_usd - fee) / c.close, 6)})
+        curve.append([c.ts, round(cash + qty * c.close, 2)])
+    final = curve[-1][1]
+    return BacktestResult(
+        strategy=f"DCA ${daily_usd:g}/day", initial_usd=capital,
+        final_equity=final, total_return_pct=round((final / capital - 1) * 100, 2),
+        max_drawdown_pct=round(_metrics(curve), 2), trades=buys, buys=buys,
+        sells=0, realized_grid_profit=0.0, fees_paid=round(fees, 2),
+        breaker_events=breaker_events, equity_curve=curve, trade_log=log)
+
+
+def run_buy_hold(candles, capital: float, fee_rate: float = 0.0025) -> BacktestResult:
+    fee = capital * fee_rate
+    qty = (capital - fee) / candles[0].close
+    curve = [[c.ts, round(qty * c.close, 2)] for c in candles]
+    final = curve[-1][1]
+    return BacktestResult(
+        strategy="buy & hold", initial_usd=capital, final_equity=final,
+        total_return_pct=round((final / capital - 1) * 100, 2),
+        max_drawdown_pct=round(_metrics(curve), 2), trades=1, buys=1, sells=0,
+        realized_grid_profit=0.0, fees_paid=round(fee, 2), breaker_events=0,
+        equity_curve=curve, trade_log=[])
