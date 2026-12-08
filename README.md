@@ -29,6 +29,11 @@ prior BTC grid/DCA simulation research, but all code here is new.
   top-10 holder concentration (15). Each factor shows its subscore and a plain
   -language warning when it dominates.
 
+## Demo
+
+- **Video walkthrough (2 min):** [demo/solgrid-demo.mp4](demo/solgrid-demo.mp4)
+- **Online dashboard:** https://xx6708603-sys.github.io/solgrid-radar/ (static snapshot of the live backtest results; data attributed to CoinGecko)
+
 ## How CoinGecko API is used
 
 CoinGecko is the product's data core. The API key is read from the
@@ -79,20 +84,26 @@ CDN needed). Results are also written to `data/results.json`.
 
 ## Screenshots
 
-<!-- TODO before submission: dashboard overview, risk radar close-up, breaker moment -->
+Dashboard overview, risk radar, and strategy comparison (live CoinGecko data):
+
 ![Strategy returns](docs/strategy-returns.png)
 ![Risk scores](docs/risk-scores.png)
 ![Equity curves](docs/equity-curves.png)
 
-## Findings so far (fixture data — will be replaced with live runs)
+## Findings from the live run (CoinGecko data, 90 days, $10,000 paper capital, 0.25%/side fees)
 
-- Completed grid round-trips realize positive profit even in crashes, but
-  unrealized losses on unsold inventory decide the total result. A grid is
-  "buy in steps, sell in steps", not "profit from falling prices".
-- Wider bands (±40%) draw down less than active bands (±20%) in downtrends:
-  capital deploys slower and fees are lower.
-- DCA frequency barely matters; entry cost and final price do. The breaker's
-  value is forcing a pause instead of averaging into a collapse.
+Live results (`data/results.json`, mode `live`) for SOL, JUP, and BONK:
+
+| Token | Risk score | Grid ±40% | Grid ±20% | DCA $50/day | Buy & hold |
+|---|---|---|---|---|---|
+| SOL | 21.3 (B) | −6.75% | −10.94% | −15.20% | −40.41% |
+| JUP | 36.3 (B) | +0.58% | −0.26% | −3.15% | −24.47% |
+| BONK | 41.3 (C) | −2.31% | −5.31% | −4.36% | −36.13% |
+
+- In a falling market the wide grid lost far less than buy & hold on all three tokens — but "lost less" is not "made money": only JUP's wide grid finished positive, by +0.58%. Completed grid round-trips realize profit; unsold inventory in a downtrend decides the total.
+- The wide band (±40%) beat the active band (±20%) on every token: slower capital deployment, fewer trades, and roughly half the fees (e.g. SOL: 38 trades / $14.42 fees vs 90 trades / $33.97).
+- Max drawdown tells the same story: SOL buy & hold −56.64% vs wide grid −9.02%.
+- The −20% circuit breaker never fired in this window because grid equity stayed above the line; it remains a guardrail for deeper crashes, not a return source. DCA frequency barely mattered; entry cost and final price did.
 
 ## Limitations
 
