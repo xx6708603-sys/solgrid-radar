@@ -89,6 +89,41 @@ def test_breaker_hysteresis_no_flapping():
     assert not late_buys, "no buys while breaker is on"
 
 
+def _expect_value_error(fn, label):
+    try:
+        fn()
+    except ValueError:
+        return
+    raise AssertionError(f"expected ValueError: {label}")
+
+
+def test_invalid_inputs_raise_value_error():
+    c = sawtooth(n=48)
+    # empty series / bad capital must fail fast, not crash mid-run
+    _expect_value_error(lambda: run_grid([], 10000, GridConfig()), "grid empty candles")
+    _expect_value_error(lambda: run_dca([], 10000), "dca empty candles")
+    _expect_value_error(lambda: run_buy_hold([], 10000), "hold empty candles")
+    _expect_value_error(lambda: run_grid(c, 0, GridConfig()), "grid zero capital")
+    _expect_value_error(lambda: run_buy_hold(c, -5), "hold negative capital")
+    bad = [Candle(1759276800, 0.0, 0.0, 0.0, 0.0, 1.0)]
+    _expect_value_error(lambda: run_buy_hold(bad, 10000), "non-positive close")
+    # GridConfig parameter ranges
+    _expect_value_error(lambda: GridConfig(grids=0), "grids=0")
+    _expect_value_error(lambda: GridConfig(band_pct=1.5), "band_pct>=1")
+    _expect_value_error(lambda: GridConfig(band_pct=0), "band_pct=0")
+    _expect_value_error(lambda: GridConfig(per_grid_usd=0), "per_grid_usd=0")
+    _expect_value_error(lambda: GridConfig(fee_rate=-0.01), "negative fee")
+    # strategy-level parameters
+    _expect_value_error(lambda: run_dca(c, 10000, daily_usd=0), "daily_usd=0")
+    _expect_value_error(lambda: run_grid(c, 10000, GridConfig(),
+                                         breaker_ratio=0.85, resume_ratio=0.85),
+                        "resume<=breaker")
+    _expect_value_error(lambda: run_dca(c, 10000, breaker_ratio=1.2), "breaker>=1")
+    # valid edge values still run: 1 grid, zero fee
+    r = run_grid(c, 10000, GridConfig(grids=1, fee_rate=0.0))
+    assert r.fees_paid == 0 and len(r.equity_curve) == len(c)
+
+
 def test_coingecko_plan_routing():
     assert plan_config("analyst") == ("https://pro-api.coingecko.com/api/v3", "x-cg-pro-api-key")
     assert plan_config("pro")[1] == "x-cg-pro-api-key"

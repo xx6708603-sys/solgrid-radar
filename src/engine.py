@@ -12,6 +12,10 @@ Strategy semantics (paper trading only, spot long, no leverage):
   Mirrors the operator's -20% rule.
 - Fill model: a level is filled if the candle range touches it. No slippage;
   results are therefore optimistic vs live DEX execution. Documented in README.
+- Input validation: empty candle series, non-positive capital/prices and
+  out-of-range strategy parameters raise ValueError up front instead of
+  crashing mid-run (IndexError / ZeroDivisionError) or silently producing
+  meaningless equity curves.
 """
 from __future__ import annotations
 
@@ -25,6 +29,39 @@ class GridConfig:
     grids: int = 20
     per_grid_usd: float = 150.0
     fee_rate: float = 0.0025        # 0.25% per side, typical DEX swap fee
+
+    def __post_init__(self):
+        if not 0 < self.band_pct < 1:
+            raise ValueError(f"band_pct must be in (0, 1), got {self.band_pct}")
+        if not isinstance(self.grids, int) or self.grids < 1:
+            raise ValueError(f"grids must be a positive int, got {self.grids!r}")
+        if self.per_grid_usd <= 0:
+            raise ValueError(f"per_grid_usd must be > 0, got {self.per_grid_usd}")
+        _validate_fee_rate(self.fee_rate)
+
+
+def _validate_fee_rate(fee_rate: float) -> None:
+    if not 0 <= fee_rate < 1:
+        raise ValueError(f"fee_rate must be in [0, 1), got {fee_rate}")
+
+
+def _validate_candles_capital(candles, capital: float) -> None:
+    if not candles:
+        raise ValueError("candles must not be empty")
+    if capital <= 0:
+        raise ValueError(f"capital must be > 0, got {capital}")
+    for c in candles:
+        if c.close <= 0:
+            raise ValueError(f"candle close must be > 0, got {c.close} at ts={c.ts}")
+
+
+def _validate_breaker(breaker_ratio: float, resume_ratio: float) -> None:
+    if not 0 < breaker_ratio < 1:
+        raise ValueError(f"breaker_ratio must be in (0, 1), got {breaker_ratio}")
+    if resume_ratio <= breaker_ratio:
+        raise ValueError(
+            f"resume_ratio ({resume_ratio}) must exceed breaker_ratio "
+            f"({breaker_ratio}) or the breaker can never stay latched")
 
 
 @dataclass
@@ -55,6 +92,8 @@ def _metrics(curve: list) -> float:
 
 def run_grid(candles, capital: float, cfg: GridConfig,
              breaker_ratio: float = 0.80, resume_ratio: float = 0.85) -> BacktestResult:
+    _validate_candles_capital(candles, capital)
+    _validate_breaker(breaker_ratio, resume_ratio)
     anchor = candles[0].close
     lo, hi = anchor * (1 - cfg.band_pct), anchor * (1 + cfg.band_pct)
     step = (hi - lo) / cfg.grids
@@ -124,6 +163,11 @@ def run_grid(candles, capital: float, cfg: GridConfig,
 def run_dca(candles, capital: float, daily_usd: float = 50.0,
             fee_rate: float = 0.0025, breaker_ratio: float = 0.80,
             resume_ratio: float = 0.85) -> BacktestResult:
+    _validate_candles_capital(candles, capital)
+    _validate_fee_rate(fee_rate)
+    _validate_breaker(breaker_ratio, resume_ratio)
+    if daily_usd <= 0:
+        raise ValueError(f"daily_usd must be > 0, got {daily_usd}")
     cash, qty, fees, buys = capital, 0.0, 0.0, 0
     breaker_on, breaker_events = False, 0
     curve, log = [], []
@@ -158,6 +202,8 @@ def run_dca(candles, capital: float, daily_usd: float = 50.0,
 
 
 def run_buy_hold(candles, capital: float, fee_rate: float = 0.0025) -> BacktestResult:
+    _validate_candles_capital(candles, capital)
+    _validate_fee_rate(fee_rate)
     fee = capital * fee_rate
     qty = (capital - fee) / candles[0].close
     curve = [[c.ts, round(qty * c.close, 2)] for c in candles]
