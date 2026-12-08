@@ -34,6 +34,20 @@ prior BTC grid/DCA simulation research, but all code here is new.
 - **Video walkthrough (2 min):** [demo/solgrid-demo.mp4](demo/solgrid-demo.mp4)
 - **Online dashboard:** https://xx6708603-sys.github.io/solgrid-radar/ (static snapshot of the live backtest results; data attributed to CoinGecko)
 
+## MCP server (for AI agents)
+
+`src/mcp_server.py` exposes the backtester and risk radar as Model Context
+Protocol tools over stdio, so agents can call them directly:
+
+- `backtest_token` — grid (±40%/±20%), DCA and buy&hold comparison with fees
+- `risk_score` — five-factor token risk score with subscores
+
+```bash
+python3 src/mcp_server.py   # stdio JSON-RPC; add to your MCP client config
+```
+
+Paper trading only — the server has no wallet, signing, or order code paths.
+
 ## How CoinGecko API is used
 
 CoinGecko is the product's data core. The API key is read from the
