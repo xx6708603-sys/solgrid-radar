@@ -8,6 +8,7 @@ from engine import GridConfig, run_buy_hold, run_dca, run_grid  # noqa: E402
 from fixtures import Candle, build_fixtures  # noqa: E402
 from coingecko_client import CoinGeckoClient, plan_config  # noqa: E402
 from risk import score_token  # noqa: E402
+from run_backtest import parse_args  # noqa: E402
 
 
 def sawtooth(n=400, base=100.0, amp=0.15, period=40):
@@ -122,6 +123,32 @@ def test_invalid_inputs_raise_value_error():
     # valid edge values still run: 1 grid, zero fee
     r = run_grid(c, 10000, GridConfig(grids=1, fee_rate=0.0))
     assert r.fees_paid == 0 and len(r.equity_curve) == len(c)
+
+
+def test_cli_defaults_match_legacy_setup():
+    a = parse_args([])
+    assert a.live is False
+    assert (a.capital, a.grids, a.per_grid_usd, a.dca_daily) == (10000.0, 20, 150.0, 50.0)
+    assert (a.fee_rate, a.breaker, a.resume) == (0.0025, 0.80, 0.85)
+
+
+def test_cli_overrides_and_validation():
+    a = parse_args(["--live", "--capital", "5000", "--grids", "30",
+                    "--fee-rate", "0.001", "--breaker", "0.7", "--resume", "0.9"])
+    assert a.live and a.capital == 5000 and a.grids == 30 and a.fee_rate == 0.001
+    # the parsed values must actually drive a run: zero fee => zero fees paid
+    b = parse_args(["--fee-rate", "0", "--capital", "2000"])
+    r = run_grid(sawtooth(n=96), b.capital,
+                 GridConfig(grids=b.grids, per_grid_usd=b.per_grid_usd, fee_rate=b.fee_rate),
+                 breaker_ratio=b.breaker, resume_ratio=b.resume)
+    assert r.fees_paid == 0 and r.initial_usd == 2000
+    # invalid combinations fail fast at parse time
+    _expect_value_error(lambda: parse_args(["--capital", "0"]), "capital=0")
+    _expect_value_error(lambda: parse_args(["--grids", "0"]), "grids=0")
+    _expect_value_error(lambda: parse_args(["--dca-daily", "-1"]), "dca-daily<0")
+    _expect_value_error(lambda: parse_args(["--fee-rate", "1.5"]), "fee-rate>=1")
+    _expect_value_error(lambda: parse_args(["--breaker", "0.9", "--resume", "0.85"]),
+                        "resume<=breaker")
 
 
 def test_coingecko_plan_routing():
