@@ -3,12 +3,19 @@
 Usage:
   python3 src/run_backtest.py            # fixture mode (offline)
   COINGECKO_API_KEY=... python3 src/run_backtest.py --live
+  python3 src/run_backtest.py --capital 5000 --grids 30 --fee-rate 0.001
+
+Strategy parameters are CLI options (see --help); defaults reproduce the
+original fixed setup ($10,000 capital, 20 grids, $150/grid, $50/day DCA,
+0.25% fee, breaker 80%/85%). Invalid combinations fail fast with a clear
+error instead of producing meaningless curves.
 
 Writes data/results.json and web/data.js (embedded copy so the dashboard
 works from file:// without fetch). Prints a summary table.
 """
 from __future__ import annotations
 
+import argparse
 import json
 import os
 import sys
@@ -21,6 +28,47 @@ from risk import score_token  # noqa: E402
 
 ROOT = os.path.join(os.path.dirname(__file__), "..")
 CAPITAL = 10000.0
+
+
+def parse_args(argv=None):
+    """Parse CLI options and validate them against engine constraints.
+
+    Raises ValueError on out-of-range combinations so bad flags fail fast
+    with a readable message rather than a mid-run crash.
+    """
+    p = argparse.ArgumentParser(
+        description="SolGrid Radar backtest: grid A/B + DCA + buy&hold + risk score")
+    p.add_argument("--live", action="store_true",
+                   help="use live CoinGecko + Solana RPC data (needs COINGECKO_API_KEY)")
+    p.add_argument("--capital", type=float, default=CAPITAL,
+                   help="starting capital in USD (default %(default)s)")
+    p.add_argument("--fee-rate", type=float, default=0.0025,
+                   help="per-side fee rate, e.g. 0.0025 = 0.25%% (default %(default)s)")
+    p.add_argument("--grids", type=int, default=20,
+                   help="grid count for both grid runs (default %(default)s)")
+    p.add_argument("--per-grid-usd", type=float, default=150.0,
+                   help="USD per grid lot (default %(default)s)")
+    p.add_argument("--dca-daily", type=float, default=50.0,
+                   help="DCA amount per day in USD (default %(default)s)")
+    p.add_argument("--breaker", type=float, default=0.80,
+                   help="circuit-breaker trip ratio of capital (default %(default)s)")
+    p.add_argument("--resume", type=float, default=0.85,
+                   help="breaker resume ratio; must exceed --breaker (default %(default)s)")
+    args = p.parse_args(argv)
+    if args.capital <= 0:
+        raise ValueError(f"--capital must be > 0, got {args.capital}")
+    if args.dca_daily <= 0:
+        raise ValueError(f"--dca-daily must be > 0, got {args.dca_daily}")
+    # GridConfig validates band/grids/per-grid/fee ranges; constructing one
+    # here surfaces those errors before any data loading happens.
+    GridConfig(band_pct=0.40, grids=args.grids,
+               per_grid_usd=args.per_grid_usd, fee_rate=args.fee_rate)
+    if not 0 < args.breaker < 1:
+        raise ValueError(f"--breaker must be in (0, 1), got {args.breaker}")
+    if args.resume <= args.breaker:
+        raise ValueError(
+            f"--resume ({args.resume}) must exceed --breaker ({args.breaker})")
+    return args
 
 
 def load_live() -> dict:
@@ -92,21 +140,29 @@ def summarize(res) -> dict:
     return d
 
 
-def main() -> None:
-    live = "--live" in sys.argv
+def main(argv=None) -> None:
+    args = parse_args(argv)
     fixture_path = os.path.join(ROOT, "data", "fixtures.json")
     if not os.path.exists(fixture_path):
         write_fixtures(fixture_path)
-    tokens = load_live() if live else load_fixtures(fixture_path)
+    tokens = load_live() if args.live else load_fixtures(fixture_path)
 
-    results = {"mode": "live" if live else "fixture (synthetic data)",
-               "capital_usd": CAPITAL, "tokens": {}}
+    results = {"mode": "live" if args.live else "fixture (synthetic data)",
+               "capital_usd": args.capital, "tokens": {}}
     for sym, t in tokens.items():
         runs = [
-            run_grid(t.candles, CAPITAL, GridConfig(band_pct=0.40, grids=20, per_grid_usd=150)),
-            run_grid(t.candles, CAPITAL, GridConfig(band_pct=0.20, grids=20, per_grid_usd=150)),
-            run_dca(t.candles, CAPITAL, daily_usd=50),
-            run_buy_hold(t.candles, CAPITAL),
+            run_grid(t.candles, args.capital,
+                     GridConfig(band_pct=0.40, grids=args.grids,
+                                per_grid_usd=args.per_grid_usd, fee_rate=args.fee_rate),
+                     breaker_ratio=args.breaker, resume_ratio=args.resume),
+            run_grid(t.candles, args.capital,
+                     GridConfig(band_pct=0.20, grids=args.grids,
+                                per_grid_usd=args.per_grid_usd, fee_rate=args.fee_rate),
+                     breaker_ratio=args.breaker, resume_ratio=args.resume),
+            run_dca(t.candles, args.capital, daily_usd=args.dca_daily,
+                    fee_rate=args.fee_rate,
+                    breaker_ratio=args.breaker, resume_ratio=args.resume),
+            run_buy_hold(t.candles, args.capital, fee_rate=args.fee_rate),
         ]
         risk = score_token(t.candles, t.market_cap_usd, t.pool_liquidity_usd,
                            t.top10_holder_share)
@@ -131,4 +187,7 @@ def main() -> None:
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except ValueError as exc:
+        raise SystemExit(f"error: {exc}")
