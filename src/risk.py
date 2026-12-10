@@ -5,6 +5,15 @@ drawdown-from-window-high 15, holder concentration 15.
 Liquidity uses pool reserve (CoinGecko onchain) and volume/liquidity turnover.
 Holder concentration comes from Solana RPC getTokenLargestAccounts when live;
 fixtures provide a stand-in share.
+
+Input validation mirrors engine.py: empty candle series, non-positive or
+non-finite closes, negative volumes, negative market cap / liquidity and a
+top-10 share outside [0, 1] raise ValueError up front. Without it, an empty
+series silently scored as zero volatility / zero drawdown, a negative close
+crashed inside math.log, and garbage market inputs were clamped into a
+plausible-looking score. Zero market cap or zero pool liquidity stay valid:
+they mean "no measurable size/liquidity" and score as maximum risk for that
+factor, which is the honest reading.
 """
 from __future__ import annotations
 
@@ -16,15 +25,38 @@ def _clamp(x: float, lo: float = 0.0, hi: float = 1.0) -> float:
     return max(lo, min(hi, x))
 
 
+def _validate_candles(candles) -> None:
+    if not candles:
+        raise ValueError("candles must not be empty")
+    for c in candles:
+        if not math.isfinite(c.close) or c.close <= 0:
+            raise ValueError(f"candle close must be > 0, got {c.close} at ts={c.ts}")
+        if not math.isfinite(c.volume) or c.volume < 0:
+            raise ValueError(f"candle volume must be >= 0, got {c.volume} at ts={c.ts}")
+
+
+def _validate_market_inputs(market_cap_usd: float, pool_liquidity_usd: float,
+                            top10_holder_share: float) -> None:
+    if not math.isfinite(market_cap_usd) or market_cap_usd < 0:
+        raise ValueError(f"market_cap_usd must be >= 0, got {market_cap_usd}")
+    if not math.isfinite(pool_liquidity_usd) or pool_liquidity_usd < 0:
+        raise ValueError(f"pool_liquidity_usd must be >= 0, got {pool_liquidity_usd}")
+    if not math.isfinite(top10_holder_share) or not 0 <= top10_holder_share <= 1:
+        raise ValueError(
+            f"top10_holder_share must be in [0, 1], got {top10_holder_share}")
+
+
 def annualized_volatility(candles) -> float:
+    _validate_candles(candles)
     rets = [math.log(candles[i].close / candles[i - 1].close)
-            for i in range(1, len(candles)) if candles[i - 1].close > 0]
+            for i in range(1, len(candles))]
     if len(rets) < 2:
         return 0.0
     return statistics.pstdev(rets) * math.sqrt(24 * 365)
 
 
 def window_drawdown(candles) -> float:
+    _validate_candles(candles)
     peak, dd = -math.inf, 0.0
     for c in candles:
         peak = max(peak, c.close)
@@ -34,6 +66,7 @@ def window_drawdown(candles) -> float:
 
 def score_token(candles, market_cap_usd: float, pool_liquidity_usd: float,
                 top10_holder_share: float) -> dict:
+    _validate_market_inputs(market_cap_usd, pool_liquidity_usd, top10_holder_share)
     vol = annualized_volatility(candles)
     dd = window_drawdown(candles)
     last24_vol = sum(c.volume for c in candles[-24:])  # fixture units / USD when live

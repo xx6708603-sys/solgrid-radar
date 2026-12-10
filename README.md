@@ -27,12 +27,15 @@ prior BTC grid/DCA simulation research, but all code here is new.
 - **Risk radar (0–100, higher = riskier).** Five explainable factors:
   volatility (30), pool liquidity (25), market cap (15), window drawdown (15),
   top-10 holder concentration (15). Each factor shows its subscore and a plain
-  -language warning when it dominates.
+  -language warning when it dominates. Invalid inputs (empty price history,
+  non-positive prices, negative market cap/liquidity, holder share outside
+  0–100%) are rejected with a clear error instead of being clamped into a
+  plausible-looking score.
 
 ## Demo
 
 - **Video walkthrough (2 min):** [demo/solgrid-demo.mp4](demo/solgrid-demo.mp4)
-- **Online dashboard:** https://xx6708603-sys.github.io/solgrid-radar/ (static snapshot of the live backtest results; data attributed to CoinGecko)
+- **Online dashboard:** https://shaodi2026.github.io/solgrid-radar/ (static snapshot of the live backtest results; data attributed to CoinGecko)
 
 ## MCP server (for AI agents)
 
@@ -86,7 +89,7 @@ trading only.
 
 ```bash
 python3 src/run_backtest.py            # offline, synthetic fixtures
-python3 tests/test_engine.py           # self-tests (11 checks)
+python3 tests/test_engine.py           # self-tests (13 checks)
 
 export COINGECKO_API_KEY=your_key      # never commit this
 export COINGECKO_PLAN=analyst          # hackathon key; use demo for Demo keys

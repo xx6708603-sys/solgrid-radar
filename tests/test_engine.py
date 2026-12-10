@@ -7,7 +7,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 from engine import GridConfig, run_buy_hold, run_dca, run_grid  # noqa: E402
 from fixtures import Candle, build_fixtures  # noqa: E402
 from coingecko_client import CoinGeckoClient, plan_config  # noqa: E402
-from risk import score_token  # noqa: E402
+from risk import annualized_volatility, score_token, window_drawdown  # noqa: E402
 from run_backtest import parse_args  # noqa: E402
 
 
@@ -149,6 +149,54 @@ def test_cli_overrides_and_validation():
     _expect_value_error(lambda: parse_args(["--fee-rate", "1.5"]), "fee-rate>=1")
     _expect_value_error(lambda: parse_args(["--breaker", "0.9", "--resume", "0.85"]),
                         "resume<=breaker")
+
+
+def test_risk_input_validation():
+    c = sawtooth(n=48)
+    # empty series must fail fast, not score as zero vol / zero drawdown
+    _expect_value_error(lambda: score_token([], 1e9, 1e7, 0.2), "risk empty candles")
+    _expect_value_error(lambda: annualized_volatility([]), "vol empty candles")
+    _expect_value_error(lambda: window_drawdown([]), "drawdown empty candles")
+    # non-positive / non-finite closes and negative volume
+    bad_close = [Candle(1759276800, 0.0, 0.0, 0.0, 0.0, 1.0)]
+    _expect_value_error(lambda: score_token(bad_close, 1e9, 1e7, 0.2), "zero close")
+    neg_close = [Candle(1759276800 + i * 3600, 100.0, 100.0, 100.0,
+                        -5.0 if i == 3 else 100.0, 1.0) for i in range(6)]
+    _expect_value_error(lambda: annualized_volatility(neg_close), "negative close")
+    bad_vol = [Candle(1759276800, 100.0, 100.0, 100.0, 100.0, -1.0)]
+    _expect_value_error(lambda: score_token(bad_vol, 1e9, 1e7, 0.2), "negative volume")
+    # market inputs: negatives and out-of-range shares are garbage, not data
+    _expect_value_error(lambda: score_token(c, -1, 1e7, 0.2), "negative market cap")
+    _expect_value_error(lambda: score_token(c, 1e9, -1, 0.2), "negative liquidity")
+    _expect_value_error(lambda: score_token(c, 1e9, 1e7, 1.5), "top10 share > 1")
+    _expect_value_error(lambda: score_token(c, 1e9, 1e7, -0.1), "top10 share < 0")
+    _expect_value_error(lambda: score_token(c, float("nan"), 1e7, 0.2), "NaN market cap")
+    # zero market cap / zero liquidity stay valid and score as max factor risk
+    r = score_token(c, 0, 0, 0.2)
+    assert r["factors"]["liquidity"]["subscore"] == 1.0
+    assert r["factors"]["market_cap"]["subscore"] == 1.0
+    assert r["factors"]["liquidity"]["turnover_24h"] == 0.0
+
+
+def test_risk_factor_monotonicity_and_grades():
+    flat = [Candle(1759276800 + i * 3600, 100.0, 100.0, 100.0, 100.0, 1.0)
+            for i in range(96)]
+    safest = score_token(flat, 1e11, 1e8, 0.10)
+    assert safest["score"] == 0.0 and safest["grade"] == "A"
+    # thinner liquidity and higher concentration must each raise the score
+    thin = score_token(flat, 1e11, 1e3, 0.10)
+    concentrated = score_token(flat, 1e11, 1e8, 0.60)
+    assert thin["score"] > safest["score"]
+    assert concentrated["score"] > safest["score"]
+    assert any("Thin pool liquidity" in n for n in thin["notes"])
+    # violent two-way series: alternating 100/50 hourly is extreme vol + deep dd
+    wild = [Candle(1759276800 + i * 3600, 100.0 if i % 2 == 0 else 50.0,
+                   100.0, 50.0, 100.0 if i % 2 == 0 else 50.0, 1.0)
+            for i in range(96)]
+    worst = score_token(wild, 1e6, 1e3, 0.70)
+    assert worst["score"] > 70 and worst["grade"] == "D"
+    assert worst["factors"]["volatility"]["subscore"] == 1.0
+    assert worst["factors"]["holder_concentration"]["subscore"] == 1.0
 
 
 def test_coingecko_plan_routing():
