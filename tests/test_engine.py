@@ -199,6 +199,41 @@ def test_risk_factor_monotonicity_and_grades():
     assert worst["factors"]["holder_concentration"]["subscore"] == 1.0
 
 
+def test_ray_fixture_extends_coverage():
+    fx = build_fixtures()
+    assert set(fx) == {"SOL", "JUP", "BONK", "RAY"}
+    ray = fx["RAY"]
+    assert ray.coingecko_id == "raydium"
+    assert ray.mint == "4k3Dyjzvzp8eMZWUXbBCjEvwSkkk59S5iCNLY3QrkX6R"
+    assert len(ray.candles) == 24 * 90
+    # OHLCV invariants must hold for every fixture series, not just RAY:
+    # a generator bug (inverted high/low, gaps, negative volume) would
+    # silently corrupt every backtest and risk score built on the data.
+    for sym, tok in fx.items():
+        prev_ts = None
+        for c in tok.candles:
+            assert c.high >= max(c.open, c.close) >= min(c.open, c.close) >= c.low, sym
+            assert c.close > 0 and c.volume >= 0, sym
+            if prev_ts is not None:
+                assert c.ts - prev_ts == 3600, f"{sym}: hourly cadence broken"
+            prev_ts = c.ts
+    # RAY's profile (smallest cap, highest concentration) must score
+    # riskier than SOL, and all four strategies must run on it end-to-end.
+    ray_risk = score_token(ray.candles, ray.market_cap_usd,
+                           ray.pool_liquidity_usd, ray.top10_holder_share)
+    sol = fx["SOL"]
+    sol_risk = score_token(sol.candles, sol.market_cap_usd,
+                           sol.pool_liquidity_usd, sol.top10_holder_share)
+    assert 0 <= ray_risk["score"] <= 100
+    assert ray_risk["score"] > sol_risk["score"]
+    assert ray_risk["factors"]["holder_concentration"]["subscore"] > \
+        sol_risk["factors"]["holder_concentration"]["subscore"]
+    for r in (run_grid(ray.candles, 10000, GridConfig()),
+              run_dca(ray.candles, 10000), run_buy_hold(ray.candles, 10000)):
+        assert len(r.equity_curve) == len(ray.candles)
+        assert r.final_equity >= 0 and r.fees_paid > 0
+
+
 def test_coingecko_plan_routing():
     assert plan_config("analyst") == ("https://pro-api.coingecko.com/api/v3", "x-cg-pro-api-key")
     assert plan_config("pro")[1] == "x-cg-pro-api-key"

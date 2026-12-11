@@ -91,6 +91,18 @@ def build_fixtures() -> dict:
             _series(37, 0.000021, hours, 0.0001, 0.014,
                     [(24 * 20, 0.0022, 2.2), (24 * 28, -0.0026, 2.6),
                      (24 * 60, 0.0006, 1.4)])),
+        # RAY adds a mid-cap DEX-governance profile the other three lack:
+        # smaller market cap than JUP/BONK with the highest top-10 holder
+        # concentration, so the concentration factor (not just volatility)
+        # has a fixture where it visibly moves the risk score.
+        "RAY": TokenFixture(
+            "RAY", "Raydium (fixture)", "raydium",
+            "4k3Dyjzvzp8eMZWUXbBCjEvwSkkk59S5iCNLY3QrkX6R",
+            "FIXTURE_POOL_RAY_USDC",
+            6.2e8, 1.8e7, 0.52,
+            _series(41, 1.80, hours, -0.0001, 0.010,
+                    [(24 * 25, 0.0012, 1.7), (24 * 45, -0.0014, 2.0),
+                     (24 * 70, 0.0003, 1.1)])),
     }
     return tokens
 

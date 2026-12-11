@@ -70,7 +70,12 @@ preflight verifies the key/plan pair before any data calls.
 All market data shown in the dashboard is attributed to CoinGecko in the UI.
 Without an API key the project runs on deterministic **synthetic fixtures**
 (clearly labeled in the UI) so the full pipeline works offline; `--live`
-swaps in real CoinGecko data.
+swaps in real CoinGecko data. Fixture coverage spans four risk profiles —
+SOL (large cap), JUP (mid-cap aggregator), BONK (high-volatility memecoin)
+and RAY (smaller DEX-governance token with the highest top-10 holder
+concentration) — so each risk factor has a fixture where it visibly moves
+the score. The live findings table below is the earlier three-token
+snapshot and is kept as recorded.
 
 ## How Solana is used
 
@@ -89,7 +94,7 @@ trading only.
 
 ```bash
 python3 src/run_backtest.py            # offline, synthetic fixtures
-python3 tests/test_engine.py           # self-tests (13 checks)
+python3 tests/test_engine.py           # self-tests (14 checks)
 
 export COINGECKO_API_KEY=your_key      # never commit this
 export COINGECKO_PLAN=analyst          # hackathon key; use demo for Demo keys
